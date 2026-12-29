@@ -2,7 +2,7 @@
 //! Data model: Host, Job, SchedulerState, MonitorEvent.
 
 use compact_str::CompactString;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Event sent from the monitor task to the TUI.
 #[derive(Debug, Clone)]
@@ -33,6 +33,7 @@ pub enum MonitorEvent {
     JobDone {
         job_id: u32,
     },
+    Log(String),
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +220,7 @@ impl SchedulerState {
             MonitorEvent::JobDone { job_id } => {
                 self.jobs.remove(&job_id);
             }
+            MonitorEvent::Log(_) => {} // no state change
         }
     }
 
@@ -236,6 +238,24 @@ impl SchedulerState {
         self.jobs
             .values()
             .filter(move |j| j.client_id == client_id && j.state == JobState::Pending)
+    }
+
+    /// Remove jobs that have been active longer than `max_age`.
+    /// Returns the IDs of removed jobs.
+    pub fn sweep_stale_jobs(&mut self, max_age: Duration) -> Vec<u32> {
+        let now = Instant::now();
+        let stale: Vec<u32> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| {
+                j.state != JobState::Pending && now.duration_since(j.start_time) > max_age
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &stale {
+            self.jobs.remove(id);
+        }
+        stale
     }
 
     /// Total active (non-pending) job count.
@@ -427,6 +447,50 @@ mod tests {
         state.apply_event(MonitorEvent::Disconnected);
         assert!(state.hosts.is_empty());
         assert!(!state.connected);
+    }
+
+    #[test]
+    fn test_sweep_stale_jobs() {
+        let mut state = SchedulerState::new();
+        let attrs = make_attrs(&[("Name", "h1")]);
+        state.apply_event(MonitorEvent::HostStats { host_id: 1, attrs });
+
+        // Add fresh pending job — should NOT be swept
+        state.apply_event(MonitorEvent::JobPending {
+            job_id: 10,
+            client_id: 1,
+            filename: "fresh.c".into(),
+        });
+        // Add stale active job — set start_time far in past via raw insertion
+        let stale_start = Instant::now() - Duration::from_secs(301);
+        state.jobs.insert(
+            20,
+            Job {
+                client_id: 1,
+                host_id: 1,
+                filename: "stale.c".into(),
+                state: JobState::RemoteActive,
+                start_time: stale_start,
+            },
+        );
+        // Add stale local job
+        state.jobs.insert(
+            30,
+            Job {
+                client_id: 1,
+                host_id: 1,
+                filename: "stale_local.c".into(),
+                state: JobState::LocalActive,
+                start_time: stale_start,
+            },
+        );
+
+        assert_eq!(state.jobs.len(), 3);
+        let removed = state.sweep_stale_jobs(Duration::from_secs(300));
+        assert_eq!(removed.len(), 2); // both stale jobs removed
+        assert!(removed.contains(&20));
+        assert!(removed.contains(&30));
+        assert_eq!(state.jobs.len(), 1); // pending job remains
     }
 
     #[test]

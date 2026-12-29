@@ -60,6 +60,7 @@ pub struct App {
     pub search_query: String,
     pub log_messages: VecDeque<String>,
     pub table_state: TableState,
+    pub last_error: Option<String>,
 }
 
 impl App {
@@ -76,6 +77,7 @@ impl App {
             search_query: String::new(),
             log_messages: VecDeque::new(),
             table_state: TableState::default(),
+            last_error: None,
         }
     }
 
@@ -495,15 +497,26 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let text = match app.view_mode {
-        ViewMode::Search => {
-            format!("Search: {}█", app.search_query)
-        }
-        ViewMode::Log => "Log view | Esc: back".into(),
-        ViewMode::Table => {
-            "j/k:nav  h/l:sort  r:reverse  space:expand  a:all  /:search  L:log  q:quit".into()
-        }
+    let (text, style) = match app.view_mode {
+        ViewMode::Search => (
+            format!("Search: {}█", app.search_query),
+            Style::default().fg(DIM).bg(Color::Black),
+        ),
+        ViewMode::Log => (
+            "Log view | Esc: back".into(),
+            Style::default().fg(DIM).bg(Color::Black),
+        ),
+        ViewMode::Table => match &app.last_error {
+            Some(err) => (
+                format!(" ERROR {}", err),
+                Style::default().fg(Color::Red).bg(Color::Black),
+            ),
+            None => (
+                "j/k:nav  h/l:sort  r:reverse  space:expand  a:all  /:search  L:log  q:quit".into(),
+                Style::default().fg(DIM).bg(Color::Black),
+            ),
+        },
     };
-    let bar = Paragraph::new(text).style(Style::default().fg(DIM).bg(Color::Black));
+    let bar = Paragraph::new(text).style(style);
     f.render_widget(bar, area);
 }

@@ -34,11 +34,11 @@ enum UiEvent {
     Key(crossterm::event::KeyEvent),
     Redraw,
     Monitor(model::MonitorEvent),
+    StaleSweep,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    env_logger::init();
     let args = Args::parse();
 
     let scheduler_addr: Option<SocketAddr> = args
@@ -87,6 +87,7 @@ async fn main() -> Result<()> {
         }
     });
 
+    let sweep_tx = event_tx.clone();
     drop(event_tx);
 
     enable_raw_mode()?;
@@ -94,6 +95,11 @@ async fn main() -> Result<()> {
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+
+    const STALE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(300);
+    const STALE_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_secs(120);
+
+    let mut sweep_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     let mut app = ui::App::new(args.anonymize);
     terminal.draw(|f| ui::draw(f, &mut app))?;
@@ -114,9 +120,27 @@ async fn main() -> Result<()> {
                 if app.log_messages.len() > 1000 {
                     app.log_messages.pop_front();
                 }
+                match &event {
+                    model::MonitorEvent::Log(msg) if msg.starts_with("monitor error:") => {
+                        app.last_error = Some(msg.clone());
+                    }
+                    model::MonitorEvent::Connected { .. } => {
+                        app.last_error = None;
+                    }
+                    _ => {}
+                }
                 app.state.apply_event(event);
             }
             UiEvent::Redraw => {}
+            UiEvent::StaleSweep => {
+                for id in app.state.sweep_stale_jobs(STALE_TIMEOUT) {
+                    app.log_messages
+                        .push_back(format!("swept stale job: {}", id));
+                }
+                if app.log_messages.len() > 1000 {
+                    app.log_messages.pop_front();
+                }
+            }
         }
         Ok(false)
     };
@@ -133,8 +157,21 @@ async fn main() -> Result<()> {
                 }
                 Some(event) = event_rx.recv() => {
                     let is_immediate = matches!(event, UiEvent::Key(_) | UiEvent::Redraw);
+                    let is_stale_sweep = matches!(event, UiEvent::StaleSweep);
                     if process_event(&mut app, event)? {
                         break;
+                    }
+                    if is_stale_sweep {
+                        sweep_handle = None;
+                    }
+                    if app.state.active_job_count() > 0 && sweep_handle.is_none() {
+                        let tx = sweep_tx.clone();
+                        sweep_handle = Some(tokio::spawn(async move {
+                            tokio::time::sleep(STALE_INTERVAL).await;
+                            let _ = tx.send(UiEvent::StaleSweep);
+                        }));
+                    } else if app.state.active_job_count() == 0 && let Some(h) = sweep_handle.take() {
+                        h.abort();
                     }
                     if is_immediate {
                         terminal.draw(|f| ui::draw(f, &mut app))?;
@@ -148,17 +185,32 @@ async fn main() -> Result<()> {
                 break;
             };
             let is_immediate = matches!(event, UiEvent::Key(_) | UiEvent::Redraw);
-            let is_monitor = matches!(event, UiEvent::Monitor(_));
+            let is_state_event = matches!(event, UiEvent::Monitor(_) | UiEvent::StaleSweep);
+            let is_stale_sweep = matches!(event, UiEvent::StaleSweep);
             if process_event(&mut app, event)? {
                 break;
+            }
+            if is_stale_sweep {
+                sweep_handle = None;
+            }
+            if app.state.active_job_count() > 0 && sweep_handle.is_none() {
+                let tx = sweep_tx.clone();
+                sweep_handle = Some(tokio::spawn(async move {
+                    tokio::time::sleep(STALE_INTERVAL).await;
+                    let _ = tx.send(UiEvent::StaleSweep);
+                }));
+            } else if app.state.active_job_count() == 0
+                && let Some(h) = sweep_handle.take()
+            {
+                h.abort();
             }
             if is_immediate {
                 terminal.draw(|f| ui::draw(f, &mut app))?;
                 last_redraw = tokio::time::Instant::now();
-            } else if is_monitor && last_redraw.elapsed() >= min_interval {
+            } else if is_state_event && last_redraw.elapsed() >= min_interval {
                 terminal.draw(|f| ui::draw(f, &mut app))?;
                 last_redraw = tokio::time::Instant::now();
-            } else if is_monitor {
+            } else if is_state_event {
                 redraw_pending = true;
             }
         }
@@ -215,5 +267,6 @@ fn format_log(event: &model::MonitorEvent) -> String {
         MonitorEvent::JobDone { job_id } => {
             format!("JobDone: id={}", job_id)
         }
+        MonitorEvent::Log(msg) => msg.clone(),
     }
 }

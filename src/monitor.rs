@@ -30,10 +30,10 @@ pub async fn run_monitor(
     loop {
         let result = connect_and_monitor(scheduler_addr, netname, &tx).await;
         if let Err(e) = result {
-            log::error!("monitor error: {}", e);
+            let _ = tx.send(MonitorEvent::Log(format!("monitor error: {}", e)));
         }
         let _ = tx.send(MonitorEvent::Disconnected);
-        log::info!("reconnecting in 5s...");
+        let _ = tx.send(MonitorEvent::Log("reconnecting in 5s...".into()));
         sleep(Duration::from_secs(5)).await;
     }
 }
@@ -46,7 +46,10 @@ async fn connect_and_monitor(
     // Discover scheduler
     let info = icecc_protocol::discover_scheduler(netname, scheduler_addr, 5).await?;
 
-    log::info!("connecting to scheduler at {}", info.address);
+    let _ = tx.send(MonitorEvent::Log(format!(
+        "connecting to scheduler at {}",
+        info.address
+    )));
 
     let mut conn = TcpSchedulerConnection::connect(info.address).await?;
 
@@ -99,14 +102,14 @@ async fn connect_and_monitor(
                 tx.send(MonitorEvent::JobDone { job_id })?;
             }
             Message::End => {
-                log::info!("received End message");
+                let _ = tx.send(MonitorEvent::Log("received End message".into()));
                 return Ok(());
             }
             Message::Ping => {
                 // Ignore keepalive
             }
             _ => {
-                log::debug!("ignoring message: {:?}", msg);
+                let _ = tx.send(MonitorEvent::Log(format!("ignoring message: {:?}", msg)));
             }
         }
     }
