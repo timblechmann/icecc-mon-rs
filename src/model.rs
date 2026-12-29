@@ -32,8 +32,19 @@ pub enum MonitorEvent {
     },
     JobDone {
         job_id: u32,
+        exitcode: u32,
+        real_msec: u32,
+        user_msec: u32,
+        sys_msec: u32,
+        pfaults: u32,
+        in_compressed: u32,
+        in_uncompressed: u32,
+        out_compressed: u32,
+        out_uncompressed: u32,
+        flags: u32,
     },
     Log(String),
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +52,7 @@ pub struct Host {
     pub id: u32,
     pub name: CompactString,
     pub max_jobs: u32,
-    pub speed: u32,
+    pub speed: f32,
     pub platform: CompactString,
     pub no_remote: bool,
     pub ip: CompactString,
@@ -58,7 +69,7 @@ impl Host {
             id,
             name: CompactString::new(""),
             max_jobs: 0,
-            speed: 0,
+            speed: 0.0,
             platform: CompactString::new(""),
             no_remote: false,
             ip: CompactString::new(""),
@@ -71,13 +82,25 @@ impl Host {
     }
 
     pub fn update_attrs(&mut self, attrs: Vec<(CompactString, CompactString)>) {
+        // Reset known fields so removed attrs don't leave stale values.
+        self.name = CompactString::new("");
+        self.max_jobs = 0;
+        self.speed = 0.0;
+        self.platform = CompactString::new("");
+        self.no_remote = false;
+        self.ip = CompactString::new("");
         for (k, v) in &attrs {
             if k == "Name" {
                 self.name = v.clone();
             } else if k == "MaxJobs" {
                 self.max_jobs = v.parse().unwrap_or(0);
             } else if k == "Speed" {
-                self.speed = v.parse::<f64>().unwrap_or(0.0) as u32;
+                let parsed = v.parse::<f32>().unwrap_or(0.0);
+                self.speed = if parsed.is_finite() {
+                    parsed.max(0.0)
+                } else {
+                    0.0
+                };
             } else if k == "Platform" {
                 self.platform = v.clone();
             } else if k == "NoRemote" {
@@ -106,11 +129,37 @@ pub struct Job {
     pub start_time: Instant,
 }
 
+/// A job that has finished, retaining its `MonJobDone` stats.
+#[allow(dead_code)] // Consumed by Phase 3 UI/monitor work; not yet wired up.
+#[derive(Debug, Clone)]
+pub struct CompletedJob {
+    pub job_id: u32,
+    pub client_id: u32,
+    pub host_id: u32,
+    pub filename: String,
+    pub state: JobState,
+    pub exitcode: u32,
+    pub real_msec: u32,
+    pub user_msec: u32,
+    pub sys_msec: u32,
+    pub pfaults: u32,
+    pub in_compressed: u32,
+    pub in_uncompressed: u32,
+    pub out_compressed: u32,
+    pub out_uncompressed: u32,
+    pub flags: u32,
+}
+
+/// Maximum number of finished jobs retained in `SchedulerState::completed_jobs`.
+pub const MAX_COMPLETED_JOBS: usize = 100;
+
 /// Aggregate state of the scheduler.
 #[derive(Debug)]
 pub struct SchedulerState {
     pub hosts: std::collections::HashMap<u32, Host>,
     pub jobs: std::collections::HashMap<u32, Job>,
+    pub completed_jobs: std::collections::VecDeque<CompletedJob>,
+    pub failed_jobs: u64,
     pub scheduler_name: CompactString,
     pub netname: CompactString,
     pub connected: bool,
@@ -130,6 +179,8 @@ impl SchedulerState {
         Self {
             hosts: std::collections::HashMap::new(),
             jobs: std::collections::HashMap::new(),
+            completed_jobs: std::collections::VecDeque::new(),
+            failed_jobs: 0,
             scheduler_name: CompactString::new(""),
             netname: CompactString::new(""),
             connected: false,
@@ -185,14 +236,34 @@ impl SchedulerState {
             }
             MonitorEvent::JobBegin { job_id, host_id } => {
                 if let Some(job) = self.jobs.get_mut(&job_id) {
+                    let already_active =
+                        matches!(job.state, JobState::RemoteActive | JobState::LocalActive);
                     job.host_id = host_id;
                     job.state = JobState::RemoteActive;
                     job.start_time = Instant::now();
+                    if !already_active {
+                        if let Some(host) = self.hosts.get_mut(&host_id) {
+                            host.total_in += 1;
+                        }
+                        if let Some(host) = self.hosts.get_mut(&job.client_id) {
+                            host.total_out += 1;
+                        }
+                        self.total_remote += 1;
+                    }
+                } else {
+                    // No pending job: create a placeholder and count normally.
+                    self.jobs.insert(
+                        job_id,
+                        Job {
+                            client_id: 0,
+                            host_id,
+                            filename: String::new(),
+                            state: JobState::RemoteActive,
+                            start_time: Instant::now(),
+                        },
+                    );
                     if let Some(host) = self.hosts.get_mut(&host_id) {
                         host.total_in += 1;
-                    }
-                    if let Some(host) = self.hosts.get_mut(&job.client_id) {
-                        host.total_out += 1;
                     }
                     self.total_remote += 1;
                 }
@@ -202,6 +273,10 @@ impl SchedulerState {
                 host_id,
                 filename,
             } => {
+                let already_local = self
+                    .jobs
+                    .get(&job_id)
+                    .is_some_and(|j| j.state == JobState::LocalActive);
                 self.jobs.insert(
                     job_id,
                     Job {
@@ -212,15 +287,55 @@ impl SchedulerState {
                         start_time: Instant::now(),
                     },
                 );
-                if let Some(host) = self.hosts.get_mut(&host_id) {
-                    host.total_local += 1;
+                if !already_local {
+                    if let Some(host) = self.hosts.get_mut(&host_id) {
+                        host.total_local += 1;
+                    }
+                    self.total_local += 1;
                 }
-                self.total_local += 1;
             }
-            MonitorEvent::JobDone { job_id } => {
-                self.jobs.remove(&job_id);
+            MonitorEvent::JobDone {
+                job_id,
+                exitcode,
+                real_msec,
+                user_msec,
+                sys_msec,
+                pfaults,
+                in_compressed,
+                in_uncompressed,
+                out_compressed,
+                out_uncompressed,
+                flags,
+            } => {
+                if let Some(job) = self.jobs.remove(&job_id) {
+                    if exitcode != 0 {
+                        self.failed_jobs += 1;
+                    }
+                    self.completed_jobs.push_back(CompletedJob {
+                        job_id,
+                        client_id: job.client_id,
+                        host_id: job.host_id,
+                        filename: job.filename,
+                        state: job.state,
+                        exitcode,
+                        real_msec,
+                        user_msec,
+                        sys_msec,
+                        pfaults,
+                        in_compressed,
+                        in_uncompressed,
+                        out_compressed,
+                        out_uncompressed,
+                        flags,
+                    });
+                    while self.completed_jobs.len() > MAX_COMPLETED_JOBS {
+                        self.completed_jobs.pop_front();
+                    }
+                }
+                // Unknown job_id: no-op, no CompletedJob pushed.
             }
-            MonitorEvent::Log(_) => {} // no state change
+            MonitorEvent::Log(_) => {}   // no state change
+            MonitorEvent::Error(_) => {} // no state change
         }
     }
 
@@ -230,6 +345,13 @@ impl SchedulerState {
             j.host_id == host_id
                 && matches!(j.state, JobState::RemoteActive | JobState::LocalActive)
         })
+    }
+
+    /// All pending jobs as `(job_id, job)` pairs, unsorted.
+    pub fn pending_jobs(&self) -> impl Iterator<Item = (&u32, &Job)> {
+        self.jobs
+            .iter()
+            .filter(|(_, j)| j.state == JobState::Pending)
     }
 
     /// Pending jobs from a given client.
@@ -243,7 +365,10 @@ impl SchedulerState {
     /// Remove jobs that have been active longer than `max_age`.
     /// Returns the IDs of removed jobs.
     pub fn sweep_stale_jobs(&mut self, max_age: Duration) -> Vec<u32> {
-        let now = Instant::now();
+        self.sweep_stale_jobs_at(Instant::now(), max_age)
+    }
+
+    fn sweep_stale_jobs_at(&mut self, now: Instant, max_age: Duration) -> Vec<u32> {
         let stale: Vec<u32> = self
             .jobs
             .iter()
@@ -282,8 +407,34 @@ impl SchedulerState {
             .count()
     }
 
+    /// Active (non-pending) job counts keyed by host id.
+    ///
+    /// Hosts with no active jobs are omitted; use `unwrap_or(0)` for lookups.
+    pub fn active_counts(&self) -> std::collections::HashMap<u32, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for job in self.jobs.values() {
+            if matches!(job.state, JobState::RemoteActive | JobState::LocalActive) {
+                *counts.entry(job.host_id).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     /// Sorted host IDs for display.
+    /// Retained for callers/tests; rendering uses the counts-aware variant.
+    #[allow(dead_code)]
     pub fn sorted_host_ids(&self, sort_col: SortColumn, reverse: bool) -> Vec<u32> {
+        self.sorted_host_ids_with_counts(sort_col, reverse, &self.active_counts())
+    }
+
+    /// Sorted host IDs using precomputed `active_counts` for the `Current`
+    /// column, avoiding an O(n^2) rescan of jobs inside the comparator.
+    pub fn sorted_host_ids_with_counts(
+        &self,
+        sort_col: SortColumn,
+        reverse: bool,
+        counts: &std::collections::HashMap<u32, usize>,
+    ) -> Vec<u32> {
         let mut ids: Vec<u32> = self.hosts.keys().copied().collect();
         ids.sort_by(|a, b| {
             let ha = &self.hosts[a];
@@ -292,14 +443,18 @@ impl SchedulerState {
                 SortColumn::Id => ha.id.cmp(&hb.id),
                 SortColumn::Name => ha.name.cmp(&hb.name),
                 SortColumn::In => ha.total_in.cmp(&hb.total_in),
-                SortColumn::Current => self
-                    .active_jobs_on_host(*a)
-                    .count()
-                    .cmp(&self.active_jobs_on_host(*b).count()),
+                SortColumn::Current => counts
+                    .get(a)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&counts.get(b).copied().unwrap_or(0)),
                 SortColumn::MaxJobs => ha.max_jobs.cmp(&hb.max_jobs),
                 SortColumn::Out => ha.total_out.cmp(&hb.total_out),
                 SortColumn::Local => ha.total_local.cmp(&hb.total_local),
-                SortColumn::Speed => ha.speed.cmp(&hb.speed),
+                SortColumn::Speed => ha
+                    .speed
+                    .partial_cmp(&hb.speed)
+                    .unwrap_or(std::cmp::Ordering::Equal),
             };
             if reverse { cmp.reverse() } else { cmp }
         });
@@ -368,6 +523,29 @@ mod tests {
             .collect()
     }
 
+    fn job_done_event(job_id: u32, exitcode: u32) -> MonitorEvent {
+        MonitorEvent::JobDone {
+            job_id,
+            exitcode,
+            real_msec: 0,
+            user_msec: 0,
+            sys_msec: 0,
+            pfaults: 0,
+            in_compressed: 0,
+            in_uncompressed: 0,
+            out_compressed: 0,
+            out_uncompressed: 0,
+            flags: 0,
+        }
+    }
+
+    fn add_host(state: &mut SchedulerState, host_id: u32) {
+        state.apply_event(MonitorEvent::HostStats {
+            host_id,
+            attrs: make_attrs(&[("Name", "h1")]),
+        });
+    }
+
     #[test]
     fn test_apply_host_stats() {
         let mut state = SchedulerState::new();
@@ -419,7 +597,7 @@ mod tests {
         assert_eq!(state.active_job_count(), 1);
 
         // Done
-        state.apply_event(MonitorEvent::JobDone { job_id: 10 });
+        state.apply_event(job_done_event(10, 0));
         assert_eq!(state.active_job_count(), 0);
     }
 
@@ -491,6 +669,297 @@ mod tests {
         assert!(removed.contains(&20));
         assert!(removed.contains(&30));
         assert_eq!(state.jobs.len(), 1); // pending job remains
+    }
+
+    #[test]
+    fn test_speed_parse_float() {
+        let mut host = Host::new(1, 0);
+        host.update_attrs(make_attrs(&[("Name", "h1"), ("Speed", "100.000")]));
+        assert_eq!(host.speed, 100.0);
+
+        host.update_attrs(make_attrs(&[("Name", "h1"), ("Speed", "12.5")]));
+        assert_eq!(host.speed, 12.5);
+
+        host.update_attrs(make_attrs(&[("Name", "h1"), ("Speed", "not-a-number")]));
+        assert_eq!(host.speed, 0.0);
+
+        host.update_attrs(make_attrs(&[("Name", "h1"), ("Speed", "-3.5")]));
+        assert_eq!(host.speed, 0.0);
+    }
+
+    #[test]
+    fn test_unknown_job_begin_creates_placeholder() {
+        let mut state = SchedulerState::new();
+        add_host(&mut state, 1);
+
+        state.apply_event(MonitorEvent::JobBegin {
+            job_id: 99,
+            host_id: 1,
+        });
+
+        assert_eq!(state.jobs.len(), 1);
+        let job = &state.jobs[&99];
+        assert_eq!(job.state, JobState::RemoteActive);
+        assert_eq!(job.host_id, 1);
+        assert_eq!(job.filename, "");
+        assert_eq!(state.hosts[&1].total_in, 1);
+        assert_eq!(state.total_remote, 1);
+    }
+
+    #[test]
+    fn test_duplicate_job_begin_no_double_count() {
+        let mut state = SchedulerState::new();
+        add_host(&mut state, 1);
+        add_host(&mut state, 2);
+        state.apply_event(MonitorEvent::JobPending {
+            job_id: 10,
+            client_id: 1,
+            filename: "test.c".into(),
+        });
+
+        state.apply_event(MonitorEvent::JobBegin {
+            job_id: 10,
+            host_id: 1,
+        });
+        state.apply_event(MonitorEvent::JobBegin {
+            job_id: 10,
+            host_id: 2,
+        });
+
+        assert_eq!(state.jobs.len(), 1);
+        assert_eq!(state.jobs[&10].host_id, 2);
+        assert_eq!(state.jobs[&10].state, JobState::RemoteActive);
+        assert_eq!(state.hosts[&1].total_in, 1);
+        assert_eq!(state.hosts[&2].total_in, 0);
+        assert_eq!(state.hosts[&1].total_out, 1);
+        assert_eq!(state.total_remote, 1);
+    }
+
+    #[test]
+    fn test_duplicate_local_job_begin_no_double_count() {
+        let mut state = SchedulerState::new();
+        add_host(&mut state, 1);
+
+        state.apply_event(MonitorEvent::LocalJobBegin {
+            job_id: 20,
+            host_id: 1,
+            filename: "main.c".into(),
+        });
+        state.apply_event(MonitorEvent::LocalJobBegin {
+            job_id: 20,
+            host_id: 1,
+            filename: "main.c".into(),
+        });
+
+        assert_eq!(state.jobs.len(), 1);
+        assert_eq!(state.local_job_count(), 1);
+        assert_eq!(state.hosts[&1].total_local, 1);
+        assert_eq!(state.total_local, 1);
+    }
+
+    #[test]
+    fn test_update_attrs_removal_resets_fields() {
+        let mut host = Host::new(1, 0);
+        host.update_attrs(make_attrs(&[
+            ("Name", "h1"),
+            ("MaxJobs", "4"),
+            ("Speed", "100.000"),
+            ("Platform", "x86_64-linux-gnu"),
+            ("NoRemote", "true"),
+            ("IP", "10.0.0.1"),
+        ]));
+        assert_eq!(host.name, "h1");
+        assert_eq!(host.max_jobs, 4);
+        assert_eq!(host.speed, 100.0);
+        assert_eq!(host.platform, "x86_64-linux-gnu");
+        assert!(host.no_remote);
+        assert_eq!(host.ip, "10.0.0.1");
+
+        host.update_attrs(make_attrs(&[("Name", "h1")]));
+
+        assert_eq!(host.name, "h1");
+        assert_eq!(host.max_jobs, 0);
+        assert_eq!(host.speed, 0.0);
+        assert_eq!(host.platform, "");
+        assert!(!host.no_remote);
+        assert_eq!(host.ip, "");
+    }
+
+    #[test]
+    fn test_job_done_stores_stats_and_failed_count() {
+        let mut state = SchedulerState::new();
+        add_host(&mut state, 1);
+        state.apply_event(MonitorEvent::JobPending {
+            job_id: 10,
+            client_id: 1,
+            filename: "test.c".into(),
+        });
+        state.apply_event(MonitorEvent::JobBegin {
+            job_id: 10,
+            host_id: 1,
+        });
+
+        state.apply_event(MonitorEvent::JobDone {
+            job_id: 10,
+            exitcode: 1,
+            real_msec: 1000,
+            user_msec: 800,
+            sys_msec: 50,
+            pfaults: 7,
+            in_compressed: 500,
+            in_uncompressed: 1000,
+            out_compressed: 200,
+            out_uncompressed: 400,
+            flags: 3,
+        });
+
+        assert!(state.jobs.is_empty());
+        assert_eq!(state.failed_jobs, 1);
+        assert_eq!(state.completed_jobs.len(), 1);
+        let done = &state.completed_jobs[0];
+        assert_eq!(done.job_id, 10);
+        assert_eq!(done.client_id, 1);
+        assert_eq!(done.host_id, 1);
+        assert_eq!(done.filename, "test.c");
+        assert_eq!(done.state, JobState::RemoteActive);
+        assert_eq!(done.exitcode, 1);
+        assert_eq!(done.real_msec, 1000);
+        assert_eq!(done.user_msec, 800);
+        assert_eq!(done.sys_msec, 50);
+        assert_eq!(done.pfaults, 7);
+        assert_eq!(done.in_compressed, 500);
+        assert_eq!(done.in_uncompressed, 1000);
+        assert_eq!(done.out_compressed, 200);
+        assert_eq!(done.out_uncompressed, 400);
+        assert_eq!(done.flags, 3);
+
+        // Successful completion does not bump the failed counter.
+        state.apply_event(MonitorEvent::JobPending {
+            job_id: 11,
+            client_id: 1,
+            filename: "ok.c".into(),
+        });
+        state.apply_event(MonitorEvent::JobBegin {
+            job_id: 11,
+            host_id: 1,
+        });
+        state.apply_event(job_done_event(11, 0));
+        assert_eq!(state.failed_jobs, 1);
+        assert_eq!(state.completed_jobs.len(), 2);
+
+        // Unknown job_id: no-op, no push.
+        state.apply_event(job_done_event(999, 1));
+        assert_eq!(state.failed_jobs, 1);
+        assert_eq!(state.completed_jobs.len(), 2);
+    }
+
+    #[test]
+    fn test_completed_jobs_capped_at_100() {
+        let mut state = SchedulerState::new();
+        add_host(&mut state, 1);
+        // Drive real completions: ids 0..=100 (101 jobs).
+        for job_id in 0..=100u32 {
+            state.apply_event(MonitorEvent::LocalJobBegin {
+                job_id,
+                host_id: 1,
+                filename: format!("f{job_id}.c"),
+            });
+            state.apply_event(job_done_event(job_id, 0));
+        }
+        assert_eq!(state.completed_jobs.len(), MAX_COMPLETED_JOBS);
+        assert_eq!(state.completed_jobs.front().unwrap().job_id, 1);
+        assert_eq!(state.completed_jobs.back().unwrap().job_id, 100);
+    }
+
+    #[test]
+    fn test_sweep_boundary_exactly_max_age_not_stale() {
+        let mut state = SchedulerState::new();
+        add_host(&mut state, 1);
+        let start = Instant::now();
+        state.jobs.insert(
+            20,
+            Job {
+                client_id: 1,
+                host_id: 1,
+                filename: "boundary.c".into(),
+                state: JobState::RemoteActive,
+                start_time: start,
+            },
+        );
+        let max_age = Duration::from_secs(300);
+
+        // Aged exactly max_age: not stale (> comparison).
+        assert!(
+            state
+                .sweep_stale_jobs_at(start + max_age, max_age)
+                .is_empty()
+        );
+        assert!(state.jobs.contains_key(&20));
+
+        // One nanosecond past max_age: stale.
+        let removed = state.sweep_stale_jobs_at(start + max_age + Duration::from_nanos(1), max_age);
+        assert_eq!(removed, vec![20]);
+        assert!(!state.jobs.contains_key(&20));
+    }
+
+    #[test]
+    fn test_sorted_host_ids_by_speed_float() {
+        let mut state = SchedulerState::new();
+        state.apply_event(MonitorEvent::HostStats {
+            host_id: 1,
+            attrs: make_attrs(&[("Name", "slow"), ("Speed", "12.5")]),
+        });
+        state.apply_event(MonitorEvent::HostStats {
+            host_id: 2,
+            attrs: make_attrs(&[("Name", "fast"), ("Speed", "100.000")]),
+        });
+        assert_eq!(state.sorted_host_ids(SortColumn::Speed, false), vec![1, 2]);
+        assert_eq!(state.sorted_host_ids(SortColumn::Speed, true), vec![2, 1]);
+    }
+
+    #[test]
+    fn test_active_counts_and_sorted_with_counts() {
+        let mut state = SchedulerState::new();
+        state.apply_event(MonitorEvent::HostStats {
+            host_id: 1,
+            attrs: make_attrs(&[("Name", "h1")]),
+        });
+        state.apply_event(MonitorEvent::HostStats {
+            host_id: 2,
+            attrs: make_attrs(&[("Name", "h2")]),
+        });
+        // Pending jobs do not count as active.
+        state.apply_event(MonitorEvent::JobPending {
+            job_id: 10,
+            client_id: 1,
+            filename: "p.c".into(),
+        });
+        state.apply_event(MonitorEvent::LocalJobBegin {
+            job_id: 20,
+            host_id: 1,
+            filename: "a.c".into(),
+        });
+        state.apply_event(MonitorEvent::LocalJobBegin {
+            job_id: 21,
+            host_id: 1,
+            filename: "b.c".into(),
+        });
+        state.apply_event(MonitorEvent::JobBegin {
+            job_id: 22,
+            host_id: 2,
+        });
+
+        let counts = state.active_counts();
+        assert_eq!(counts.get(&1), Some(&2));
+        assert_eq!(counts.get(&2), Some(&1));
+        assert_eq!(
+            state.sorted_host_ids_with_counts(SortColumn::Current, false, &counts),
+            vec![2, 1]
+        );
+        assert_eq!(
+            state.sorted_host_ids_with_counts(SortColumn::Current, true, &counts),
+            vec![1, 2]
+        );
     }
 
     #[test]

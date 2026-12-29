@@ -12,7 +12,7 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - uses: dtolnay/rust-toolchain@stable
-    - run: cargo check --all-targets
+    - run: cargo check --all-targets --locked
 
   test:
     name: Test
@@ -20,7 +20,28 @@ jobs:
     steps:
     - uses: actions/checkout@v6
     - uses: dtolnay/rust-toolchain@stable
-    - run: cargo test --workspace
+    - run: cargo test --workspace --locked
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - run: cargo test --workspace --locked
+    - run: cargo clippy --all-targets --tests -- -D warnings
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Install cargo-deny
+      run: cargo install --locked cargo-deny
+    - run: cargo deny check
 
   fmt:
     name: Rustfmt

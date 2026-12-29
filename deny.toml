@@ -1,0 +1,23 @@
+[advisories]
+# No RUSTSEC advisories are ignored: `cargo deny check advisories`
+# passes against the current Cargo.lock with no ignores.
+
+[licenses]
+# Licenses actually present in Cargo.lock (see `cargo deny list` and
+# `cargo deny check licenses`). Do not add licenses without a crate
+# in the lockfile using them.
+allow = [
+    "Apache-2.0",
+    "BSL-1.0",
+    "GPL-2.0-only",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

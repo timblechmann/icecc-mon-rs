@@ -210,7 +210,7 @@ impl Message {
         let type_id = decode_u32(&mut cursor)?;
         let msg_type = MessageType::from_u32(type_id);
 
-        match msg_type {
+        let result = match msg_type {
             Some(MessageType::MonLogin) => Ok(Message::MonLogin),
             Some(MessageType::MonGetCs) => {
                 let filename = decode_string(&mut cursor)?;
@@ -284,7 +284,16 @@ impl Message {
             Some(MessageType::Ping) => Ok(Message::Ping),
             Some(MessageType::End) => Ok(Message::End),
             _ => bail!("unknown or unsupported message type: 0x{:02X}", type_id),
+        };
+
+        if cursor.position() as usize != data.len() {
+            bail!(
+                "trailing bytes after message: {} unconsumed of {}",
+                data.len() - cursor.position() as usize,
+                data.len()
+            );
         }
+        result
     }
 
     /// Encode a full framed message (length prefix + payload).
@@ -406,6 +415,34 @@ mod tests {
     fn unknown_type_errors() {
         let mut buf = Vec::new();
         encode_u32(&mut buf, 0xFF);
+        assert!(Message::decode(&buf).is_err());
+    }
+
+    #[test]
+    fn trailing_bytes_rejected() {
+        let mut buf = Message::Ping.encode();
+        buf.push(0xAA);
+        assert!(Message::decode(&buf).is_err());
+
+        let mut buf = Message::MonLogin.encode();
+        encode_u32(&mut buf, 0);
+        assert!(Message::decode(&buf).is_err());
+
+        let msg = Message::MonStats {
+            host_id: 1,
+            statmsg: "Name:x\n".into(),
+        };
+        let mut buf = msg.encode();
+        buf.extend_from_slice(b"junk");
+        assert!(Message::decode(&buf).is_err());
+    }
+
+    #[test]
+    fn truncated_message_errors() {
+        // MonStats type + host_id, missing statmsg string.
+        let mut buf = Vec::new();
+        encode_u32(&mut buf, MessageType::MonStats as u32);
+        encode_u32(&mut buf, 1);
         assert!(Message::decode(&buf).is_err());
     }
 }

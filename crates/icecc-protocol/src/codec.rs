@@ -4,6 +4,7 @@
 //! All integers are big-endian (network byte order).
 //! Strings are length-prefixed (u32 len including NUL terminator), followed by bytes + NUL.
 
+use crate::MAX_MSG_SIZE;
 use anyhow::{Result, bail};
 use std::io::Cursor;
 
@@ -34,13 +35,17 @@ pub fn encode_string(buf: &mut Vec<u8>, s: &str) {
 
 /// Read a length-prefixed string.
 pub fn decode_string(cursor: &mut Cursor<&[u8]>) -> Result<String> {
-    let len = decode_u32(cursor)? as usize;
+    let len = decode_u32(cursor)?;
     if len == 0 {
         return Ok(String::new());
     }
+    if len > MAX_MSG_SIZE {
+        bail!("string length {} exceeds maximum {}", len, MAX_MSG_SIZE);
+    }
+    let len = len as usize;
     let pos = cursor.position() as usize;
     let data = cursor.get_ref();
-    if pos + len > data.len() {
+    if len > data.len().saturating_sub(pos) {
         bail!("unexpected EOF reading string of len {}", len);
     }
     let s = std::str::from_utf8(&data[pos..pos + len - 1])?.to_string();
@@ -81,5 +86,31 @@ mod tests {
         let mut buf = Vec::new();
         encode_string(&mut buf, "hi");
         assert_eq!(buf, vec![0, 0, 0, 3, b'h', b'i', 0]);
+    }
+
+    #[test]
+    fn string_len_beyond_remaining_rejected() {
+        let mut buf = Vec::new();
+        encode_u32(&mut buf, 10); // claims 10 bytes, only 2 follow
+        buf.extend_from_slice(b"hi");
+        let mut cursor = Cursor::new(buf.as_slice());
+        assert!(decode_string(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn string_len_over_max_rejected() {
+        let mut buf = Vec::new();
+        encode_u32(&mut buf, MAX_MSG_SIZE + 1);
+        let mut cursor = Cursor::new(buf.as_slice());
+        assert!(decode_string(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn string_len_exactly_remaining_ok() {
+        let mut buf = Vec::new();
+        encode_string(&mut buf, "abc");
+        let mut cursor = Cursor::new(buf.as_slice());
+        assert_eq!(decode_string(&mut cursor).unwrap(), "abc");
+        assert_eq!(cursor.position(), buf.len() as u64);
     }
 }

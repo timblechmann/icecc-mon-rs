@@ -5,7 +5,9 @@ pub mod discovery;
 pub mod messages;
 
 pub use connection::SchedulerConnection;
-pub use discovery::discover_scheduler;
+pub use discovery::{
+    SchedulerInfo, discover_scheduler, discover_scheduler_with_port, parse_discovery_response,
+};
 pub use messages::{Language, Message, MessageType};
 
 /// icecc protocol version we support
